@@ -1,0 +1,13 @@
+mqtt:
+  enabled: false
+
+cameras:
+  test_camera:
+    enabled: true
+    ffmpeg:
+      inputs:
+        - path: rtsp://127.0.0.1:8554/dummy
+          roles:
+            - detect
+    detect:
+      enabled: false
