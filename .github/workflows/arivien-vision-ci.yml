@@ -1,0 +1,49 @@
+name: Arivien Vision CI
+
+on:
+  push:
+    paths:
+      - 'Arivien-Vision/**'
+      - '.github/workflows/arivien-vision-ci.yml'
+  pull_request:
+    paths:
+      - 'Arivien-Vision/**'
+      - '.github/workflows/arivien-vision-ci.yml'
+
+jobs:
+  engine:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: Arivien-Vision
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: Arivien-Vision/engine
+
+      - name: Unit tests
+        run: cd engine && cargo test --locked
+
+      - name: Validate configurations
+        run: |
+          cd engine
+          cargo build --release --locked
+          for f in ../config/arivien.yml ../config/demo.yml ../config/examples/*.yml; do
+            ./target/release/arivien-engine --config "$f" --check --log-level ERROR
+          done
+
+      - name: Validate Docker Compose
+        run: |
+          cp .env.example .env
+          docker compose config -q
+          docker compose -f docker-compose.yml -f compose.hailo.yml config -q
+          docker compose -f docker-compose.yml -f compose.jetson.yml config -q
+          docker compose -f docker-compose.yml -f compose.hailo.yml -f compose.lanes.yml config -q
+          docker compose -f docker-compose.yml -f compose.jetson.yml -f compose.lanes.yml config -q
+
+      - name: Build Docker image
+        run: docker build -t arivien/engine:ci engine
