@@ -57,6 +57,13 @@
   .lane button { padding:3px 8px; font-size:12px; }
   .h2row { display:flex; align-items:center; gap:10px; margin-bottom:12px; }
   .h2row h2 { margin:0; flex:1; }
+
+  .camera-stage { position:relative; width:100%; margin-top:12px;
+                  background:#08090a; border-radius:10px; overflow:hidden; }
+  .camera-stage video { display:block; width:100%; max-height:480px;
+                        object-fit:contain; }
+  .camera-stage canvas { position:absolute; inset:0; width:100%; height:100%;
+                         pointer-events:none; }
   @media (max-width:640px) { .top { grid-template-columns:1fr; } .hide-sm { display:none; } }
 </style>
   <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web/dist/ort.min.js"></script>
@@ -76,8 +83,10 @@
   <section id="camera-section">
     <h2>Live camera</h2>
     <div id="camera-status" class="muted">Camera not connected</div>
-    <video id="camera-preview" autoplay muted playsinline
-      style="display:block;width:100%;max-height:480px;background:#08090a;border-radius:10px;margin-top:12px;object-fit:contain"></video>
+    <div class="camera-stage">
+      <video id="camera-preview" autoplay muted playsinline></video>
+      <canvas id="camera-overlay"></canvas>
+    </div>
     <div style="display:flex;gap:10px;margin-top:12px;flex-wrap:wrap">
       <button id="camera-start" type="button">Start webcam</button>
       <button id="camera-stop" type="button" disabled>Stop webcam</button>
@@ -208,6 +217,182 @@ async function refresh() {
 const cameraVideo = $("camera-preview");
 let cameraStream = null;
 
+const cameraOverlay = $("camera-overlay");
+const overlayCtx = cameraOverlay.getContext("2d");
+let yoloSession = null;
+let yoloRunning = false;
+let yoloBusy = false;
+let yoloLastRun = 0;
+const yoloInputCanvas = document.createElement("canvas");
+yoloInputCanvas.width = 640;
+yoloInputCanvas.height = 640;
+const yoloInputCtx = yoloInputCanvas.getContext("2d", {willReadFrequently:true});
+
+const cocoLabels = (
+  "person,bicycle,car,motorcycle,airplane,bus,train,truck,boat,traffic light," +
+  "fire hydrant,stop sign,parking meter,bench,bird,cat,dog,horse,sheep,cow," +
+  "elephant,bear,zebra,giraffe,backpack,umbrella,handbag,tie,suitcase,frisbee," +
+  "skis,snowboard,sports ball,kite,baseball bat,baseball glove,skateboard,surfboard," +
+  "tennis racket,bottle,wine glass,cup,fork,knife,spoon,bowl,banana,apple,sandwich," +
+  "orange,broccoli,carrot,hot dog,pizza,donut,cake,chair,couch,potted plant,bed," +
+  "dining table,toilet,tv,laptop,mouse,remote,keyboard,cell phone,microwave,oven," +
+  "toaster,sink,refrigerator,book,clock,vase,scissors,teddy bear,hair drier,toothbrush"
+).split(",");
+
+function yoloIoU(a, b) {
+  const x1 = Math.max(a.x1, b.x1), y1 = Math.max(a.y1, b.y1);
+  const x2 = Math.min(a.x2, b.x2), y2 = Math.min(a.y2, b.y2);
+  const intersection = Math.max(0, x2-x1) * Math.max(0, y2-y1);
+  const areaA = (a.x2-a.x1) * (a.y2-a.y1);
+  const areaB = (b.x2-b.x1) * (b.y2-b.y1);
+  return intersection / Math.max(1e-8, areaA + areaB - intersection);
+}
+
+function yoloNms(boxes, threshold=0.45, limit=100) {
+  boxes.sort((a,b) => b.score-a.score);
+  const kept = [];
+  for (const box of boxes) {
+    if (kept.every(other =>
+      other.cls !== box.cls || yoloIoU(other, box) < threshold
+    )) kept.push(box);
+    if (kept.length >= limit) break;
+  }
+  return kept;
+}
+
+async function loadYoloModel() {
+  if (yoloSession) return;
+  if (!window.ort) throw new Error("ONNX Runtime did not load. Check internet/CDN access.");
+  ort.env.wasm.numThreads = 1;
+  yoloSession = await ort.InferenceSession.create(
+    "/models/yolov8n.onnx",
+    {executionProviders:["wasm"]}
+  );
+  if (!yoloSession.inputNames.length || !yoloSession.outputNames.length) {
+    throw new Error("YOLO model input/output metadata is missing.");
+  }
+  console.log("YOLO model loaded:", yoloSession.inputNames, yoloSession.outputNames);
+}
+
+function decodeYoloOutput(tensor, scale, padX, padY, sourceWidth, sourceHeight) {
+  const dims = tensor.dims;
+  const data = tensor.data;
+  let channels, count, transposed;
+
+  if (dims.length !== 3 || dims[0] !== 1) {
+    throw new Error("Unexpected YOLO output dimensions: " + dims.join("x"));
+  }
+  if (dims[1] === 84) {
+    channels = dims[1]; count = dims[2]; transposed = true;
+  } else if (dims[2] === 84) {
+    channels = dims[2]; count = dims[1]; transposed = false;
+  } else {
+    throw new Error("Expected 84 YOLO output channels; received " + dims.join("x"));
+  }
+
+  const at = (channel, index) =>
+    transposed ? data[channel * count + index] : data[index * channels + channel];
+
+  const candidates = [];
+  for (let i = 0; i < count; i++) {
+    let bestScore = 0, bestClass = -1;
+    for (let c = 4; c < 84; c++) {
+      const score = at(c, i);
+      if (score > bestScore) {
+        bestScore = score;
+        bestClass = c - 4;
+      }
+    }
+    if (bestScore < 0.35 || bestClass < 0) continue;
+
+    const cx = at(0,i), cy = at(1,i);
+    const w = at(2,i), h = at(3,i);
+    const x1 = Math.max(0, Math.min(sourceWidth, (cx-w/2-padX)/scale));
+    const y1 = Math.max(0, Math.min(sourceHeight, (cy-h/2-padY)/scale));
+    const x2 = Math.max(0, Math.min(sourceWidth, (cx+w/2-padX)/scale));
+    const y2 = Math.max(0, Math.min(sourceHeight, (cy+h/2-padY)/scale));
+
+    if (x2 > x1 && y2 > y1) {
+      candidates.push({x1,y1,x2,y2,score:bestScore,cls:bestClass});
+    }
+  }
+  return yoloNms(candidates);
+}
+
+function drawYoloBoxes(boxes, width, height) {
+  if (cameraOverlay.width !== width || cameraOverlay.height !== height) {
+    cameraOverlay.width = width;
+    cameraOverlay.height = height;
+  }
+  overlayCtx.clearRect(0,0,width,height);
+  overlayCtx.lineWidth = Math.max(2, width/500);
+  overlayCtx.font = `bold ${Math.max(13,width/65)}px system-ui`;
+  for (const b of boxes) {
+    const label = cocoLabels[b.cls] || `class ${b.cls}`;
+    const text = `${label} ${(b.score*100).toFixed(0)}%`;
+    const textWidth = overlayCtx.measureText(text).width;
+    const labelHeight = Math.max(20,width/35);
+    overlayCtx.strokeStyle = "#30d158";
+    overlayCtx.fillStyle = "#30d158";
+    overlayCtx.strokeRect(b.x1,b.y1,b.x2-b.x1,b.y2-b.y1);
+    const labelY = Math.max(labelHeight,b.y1);
+    overlayCtx.fillRect(b.x1,labelY-labelHeight,textWidth+10,labelHeight);
+    overlayCtx.fillStyle = "#071009";
+    overlayCtx.fillText(text,b.x1+5,labelY-5);
+  }
+}
+
+async function yoloDetectionLoop() {
+  if (!yoloRunning || !cameraStream) return;
+  requestAnimationFrame(yoloDetectionLoop);
+
+  const now = performance.now();
+  if (yoloBusy || now-yoloLastRun < 180) return;
+  if (cameraVideo.readyState < 2 || !cameraVideo.videoWidth) return;
+
+  yoloBusy = true;
+  yoloLastRun = now;
+  try {
+    const width = cameraVideo.videoWidth;
+    const height = cameraVideo.videoHeight;
+    const scale = Math.min(640/width,640/height);
+    const resizedWidth = Math.round(width*scale);
+    const resizedHeight = Math.round(height*scale);
+    const padX = (640-resizedWidth)/2;
+    const padY = (640-resizedHeight)/2;
+
+    yoloInputCtx.fillStyle = "rgb(114,114,114)";
+    yoloInputCtx.fillRect(0,0,640,640);
+    yoloInputCtx.drawImage(cameraVideo,padX,padY,resizedWidth,resizedHeight);
+
+    const pixels = yoloInputCtx.getImageData(0,0,640,640).data;
+    const input = new Float32Array(3*640*640);
+    const plane = 640*640;
+    for (let i=0; i<plane; i++) {
+      input[i] = pixels[i*4]/255;
+      input[plane+i] = pixels[i*4+1]/255;
+      input[2*plane+i] = pixels[i*4+2]/255;
+    }
+
+    const tensor = new ort.Tensor("float32",input,[1,3,640,640]);
+    const result = await yoloSession.run({
+      [yoloSession.inputNames[0]]:tensor
+    });
+    const output = result[yoloSession.outputNames[0]];
+    const boxes = decodeYoloOutput(output,scale,padX,padY,width,height);
+    drawYoloBoxes(boxes,width,height);
+    $("camera-status").textContent =
+      `YOLOv8 active · ${boxes.length} object(s) detected · local browser inference`;
+  } catch (err) {
+    yoloRunning = false;
+    console.error("YOLO detection error:",err);
+    $("camera-status").textContent = "YOLO detection error: " + err.message;
+  } finally {
+    yoloBusy = false;
+  }
+}
+
+
 $("camera-start").addEventListener("click", async () => {
   const status = $("camera-status");
   if (!navigator.mediaDevices?.getUserMedia) {
@@ -223,13 +408,24 @@ $("camera-start").addEventListener("click", async () => {
     cameraVideo.srcObject = cameraStream;
     $("camera-start").disabled = true;
     $("camera-stop").disabled = false;
-    status.textContent = "Webcam connected — local browser preview only.";
+    status.textContent = "Webcam connected — loading YOLOv8 model…";
+    try {
+      await loadYoloModel();
+      yoloRunning = true;
+      yoloLastRun = 0;
+      yoloDetectionLoop();
+    } catch (modelError) {
+      console.error("YOLO model loading failed:", modelError);
+      status.textContent = "Webcam connected, but YOLO model failed: " + modelError.message;
+    }
   } catch (err) {
     status.textContent = "Camera error: " + err.message;
   }
 });
 
 $("camera-stop").addEventListener("click", () => {
+  yoloRunning = false;
+  overlayCtx.clearRect(0,0,cameraOverlay.width,cameraOverlay.height);
   if (cameraStream) cameraStream.getTracks().forEach(track => track.stop());
   cameraStream = null;
   cameraVideo.srcObject = null;
