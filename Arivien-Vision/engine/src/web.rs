@@ -221,6 +221,22 @@ async fn index(State(w): State<Shared>, headers: HeaderMap) -> Response {
     Html(w.page.clone()).into_response()
 }
 
+
+async fn yolov8_model(State(w): State<Shared>, headers: HeaderMap) -> Response {
+    if let Err(r) = w.login(&headers) {
+        return r;
+    }
+    let model: &'static [u8] = include_bytes!("../static/models/yolov8n.onnx");
+    (
+        [
+            (header::CONTENT_TYPE, "application/octet-stream"),
+            (header::CACHE_CONTROL, "public, max-age=3600"),
+        ],
+        model,
+    )
+        .into_response()
+}
+
 async fn health() -> Json<Value> {
     Json(json!({"ok": true}))
 }
@@ -389,6 +405,7 @@ async fn not_found() -> Response {
 pub fn router(web: Web) -> Router {
     Router::new()
         .route("/", get(index))
+        .route("/models/yolov8n.onnx", get(yolov8_model))
         .route("/healthz", get(health))
         .route("/api/status", get(status))
         .route("/api/alerts", get(alerts))
